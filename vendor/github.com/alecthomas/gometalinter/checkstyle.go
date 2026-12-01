@@ -4,7 +4,7 @@ import (
 	"encoding/xml"
 	"fmt"
 
-	kingpin "gopkg.in/alecthomas/kingpin.v2"
+	kingpin "gopkg.in/alecthomas/kingpin.v3-unstable"
 )
 
 type checkstyleOutput struct {
@@ -33,21 +33,25 @@ func outputToCheckstyle(issues chan *Issue) int {
 	}
 	status := 0
 	for issue := range issues {
-		if lastFile != nil && lastFile.Name != issue.Path {
+		path := issue.Path.Relative()
+		if lastFile != nil && lastFile.Name != path {
 			out.Files = append(out.Files, lastFile)
 			lastFile = nil
 		}
 		if lastFile == nil {
-			lastFile = &checkstyleFile{
-				Name: issue.Path,
-			}
+			lastFile = &checkstyleFile{Name: path}
 		}
+
+		if config.Errors && issue.Severity != Error {
+			continue
+		}
+
 		lastFile.Errors = append(lastFile.Errors, &checkstyleError{
 			Column:   issue.Col,
 			Line:     issue.Line,
 			Message:  issue.Message,
 			Severity: string(issue.Severity),
-			Source:   issue.Linter.Name,
+			Source:   issue.Linter,
 		})
 		status = 1
 	}
