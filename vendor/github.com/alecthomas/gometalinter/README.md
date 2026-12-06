@@ -42,7 +42,8 @@ It is intended for use with editor/IDE integration.
 - [unconvert](https://github.com/mdempsky/unconvert) - Detect redundant type conversions.
 - [goconst](https://github.com/jgautheron/goconst) - Finds repeated strings that could be replaced by a constant.
 - [gosimple](https://github.com/dominikh/go-simple) - Report simplifications in code.
-- [staticcheck](https://github.com/dominikh/go-staticcheck) - Check inputs to functions for correctness
+- [staticcheck](https://github.com/dominikh/go-staticcheck) - Statically detect bugs, both obvious and subtle ones.
+- [gas](https://github.com/GoASTScanner/gas) - Inspects source code for security problems by scanning the Go AST.
 
 Disabled by default (enable with `--enable=<linter>`):
 
@@ -55,6 +56,26 @@ Disabled by default (enable with `--enable=<linter>`):
 - [unused](https://github.com/dominikh/go-unused) - Find unused variables.
 
 Additional linters can be added through the command line with `--linter=NAME:COMMAND:PATTERN` (see [below](#details)).
+
+### Configuration file
+
+gometalinter now supports a JSON configuration file which can be loaded via
+`--config=<file>`. The format of this file is determined by the Config struct
+in `config.go`.
+
+The configuration file mostly corresponds to command-line flags, with the following exceptions:
+
+- Linters defined in the configuration file will overlay existing definitions, not replace them.
+- "Enable" defines the exact set of linters that will be enabled.
+
+Here is an example configuration file:
+
+```json
+{
+  "DisableAll": true,
+  "Enable": ["deadcode", "unconvert"]
+}
+```
 
 ## Installing
 
@@ -97,6 +118,7 @@ Installing:
   unused
   misspell
   lll
+  gas
 ```
 
 Run it:
@@ -124,10 +146,6 @@ Gometalinter also supports the commonly seen `<path>/...` recursive path
 format. Note that this can be *very* slow, and you may need to increase the linter `--deadline` to allow linters to complete.
 
 ## FAQ
-
-### Configuration file
-
-gometalinter can load flags from a file with the syntax `@<file>`.
 
 ### Exit status
 
