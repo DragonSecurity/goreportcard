@@ -3,9 +3,9 @@ module github.com/gojp/goreportcard
 go 1.26.11
 
 require (
-	github.com/alecthomas/gometalinter v1.0.3
+	github.com/alecthomas/gometalinter v3.0.0+incompatible
 	github.com/client9/misspell v0.3.4
-	github.com/dgraph-io/badger/v2 v2.2007.4
+	github.com/dgraph-io/badger/v3 v3.2103.5
 	github.com/dustin/go-humanize v1.0.1
 	github.com/fzipp/gocyclo v0.3.1
 	github.com/gordonklaus/ineffassign v0.0.0-20210914165742-4cc7213b9bc8
