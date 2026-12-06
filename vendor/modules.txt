@@ -1,9 +1,6 @@
 # github.com/BurntSushi/toml v0.3.1
 ## explicit
 github.com/BurntSushi/toml
-# github.com/DataDog/zstd v1.4.8
-## explicit; go 1.14
-github.com/DataDog/zstd
 # github.com/alecthomas/gometalinter v1.0.3
 ## explicit
 github.com/alecthomas/gometalinter
@@ -27,7 +24,7 @@ github.com/cespare/xxhash/v2
 ## explicit
 github.com/client9/misspell
 github.com/client9/misspell/cmd/misspell
-# github.com/dgraph-io/badger/v2 v2.2007.2
+# github.com/dgraph-io/badger/v2 v2.2007.4
 ## explicit; go 1.12
 github.com/dgraph-io/badger/v2
 github.com/dgraph-io/badger/v2/options
@@ -64,6 +61,12 @@ github.com/google/shlex
 ## explicit; go 1.14
 github.com/gordonklaus/ineffassign
 github.com/gordonklaus/ineffassign/pkg/ineffassign
+# github.com/klauspost/compress v1.12.3
+## explicit; go 1.13
+github.com/klauspost/compress/fse
+github.com/klauspost/compress/huff0
+github.com/klauspost/compress/zstd
+github.com/klauspost/compress/zstd/internal/xxhash
 # github.com/matttproud/golang_protobuf_extensions v1.0.1
 ## explicit
 github.com/matttproud/golang_protobuf_extensions/pbutil
@@ -168,7 +171,7 @@ google.golang.org/protobuf/types/known/timestamppb
 # gopkg.in/alecthomas/kingpin.v2 v2.2.6
 ## explicit
 gopkg.in/alecthomas/kingpin.v2
-# honnef.co/go/tools v0.1.3
+# honnef.co/go/tools v0.1.4
 ## explicit; go 1.14
 honnef.co/go/tools/analysis/code
 honnef.co/go/tools/analysis/edit
