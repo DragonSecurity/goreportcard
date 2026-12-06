@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -14,18 +15,28 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"text/template"
 	"time"
 
 	"github.com/google/shlex"
-	"gopkg.in/alecthomas/kingpin.v2"
+	"gopkg.in/alecthomas/kingpin.v3-unstable"
 )
 
+// Severity of linter message.
 type Severity string
 
 // Linter message severity levels.
-const (
+const ( // nolint
 	Warning Severity = "warning"
 	Error   Severity = "error"
+)
+
+var (
+	// Locations to look for vendored linters.
+	vendoredSearchPaths = [][]string{
+		{"github.com", "alecthomas", "gometalinter", "_linters"},
+		{"gopkg.in", "alecthomas", "gometalinter.v1", "_linters"},
+	}
 )
 
 type Linter struct {
@@ -49,8 +60,12 @@ func (l *Linter) String() string {
 }
 
 func LinterFromName(name string) *Linter {
-	s := lintersFlag[name]
+	s := linterDefinitions[name]
 	parts := strings.SplitN(s, ":", 2)
+	if len(parts) < 2 {
+		kingpin.Fatalf("invalid linter: %q", name)
+	}
+
 	pattern := parts[1]
 	if p, ok := predefinedPatterns[pattern]; ok {
 		pattern = p
@@ -62,8 +77,8 @@ func LinterFromName(name string) *Linter {
 		Command:          s[0:strings.Index(s, ":")],
 		Pattern:          pattern,
 		InstallFrom:      installMap[name],
-		SeverityOverride: Severity(linterSeverityFlag[name]),
-		MessageOverride:  linterMessageOverrideFlag[name],
+		SeverityOverride: Severity(config.Severity[name]),
+		MessageOverride:  config.MessageOverride[name],
 		regex:            re,
 	}
 }
@@ -75,6 +90,8 @@ type sortedIssues struct {
 
 func (s *sortedIssues) Len() int      { return len(s.issues) }
 func (s *sortedIssues) Swap(i, j int) { s.issues[i], s.issues[j] = s.issues[j], s.issues[i] }
+
+// nolint: gocyclo
 func (s *sortedIssues) Less(i, j int) bool {
 	l, r := s.issues[i], s.issues[j]
 	for _, key := range s.order {
@@ -108,144 +125,95 @@ func (s *sortedIssues) Less(i, j int) bool {
 	return true
 }
 
-var (
-	// Locations to look for vendored linters.
-	vendoredSearchPaths = [][]string{
-		{"github.com", "alecthomas", "gometalinter", "vendor"},
-		{"gopkg.in", "alecthomas", "gometalinter.v1", "vendor"},
-	}
-	predefinedPatterns = map[string]string{
-		"PATH:LINE:COL:MESSAGE": `^(?P<path>.*?\.go):(?P<line>\d+):(?P<col>\d+):\s*(?P<message>.*)$`,
-		"PATH:LINE:MESSAGE":     `^(?P<path>.*?\.go):(?P<line>\d+):\s*(?P<message>.*)$`,
-	}
-	lintersFlag = map[string]string{
-		"aligncheck":  `aligncheck {path}:^(?:[^:]+: )?(?P<path>.*?\.go):(?P<line>\d+):(?P<col>\d+):\s*(?P<message>.+)$`,
-		"deadcode":    `deadcode {path}:^deadcode: (?P<path>.*?\.go):(?P<line>\d+):(?P<col>\d+):\s*(?P<message>.*)$`,
-		"dupl":        `dupl -plumbing -threshold {duplthreshold} {path}/*.go:^(?P<path>.*?\.go):(?P<line>\d+)-\d+:\s*(?P<message>.*)$`,
-		"errcheck":    `errcheck -abspath {path}:PATH:LINE:COL:MESSAGE`,
-		"gas":         `gas -fmt=csv {path}/*.go:^(?P<path>.*?\.go),(?P<line>\d+),(?P<message>[^,]+,[^,]+,[^,]+)`,
-		"goconst":     `goconst -min-occurrences {min_occurrences} -min-length {min_const_length} {path}:PATH:LINE:COL:MESSAGE`,
-		"gocyclo":     `gocyclo -over {mincyclo} {path}:^(?P<cyclo>\d+)\s+\S+\s(?P<function>\S+)\s+(?P<path>.*?\.go):(?P<line>\d+):(\d+)$`,
-		"gofmt":       `gofmt -l -s {path}/*.go:^(?P<path>.*?\.go)$`,
-		"goimports":   `goimports -l {path}/*.go:^(?P<path>.*?\.go)$`,
-		"golint":      "golint -min_confidence {min_confidence} {path}:PATH:LINE:COL:MESSAGE",
-		"gosimple":    "gosimple {path}:PATH:LINE:COL:MESSAGE",
-		"gotype":      "gotype -e {tests=-a} {path}:PATH:LINE:COL:MESSAGE",
-		"ineffassign": `ineffassign -n {path}:PATH:LINE:COL:MESSAGE`,
-		"interfacer":  `interfacer {path}:PATH:LINE:COL:MESSAGE`,
-		"lll":         `lll -g -l {maxlinelength} {path}/*.go:PATH:LINE:MESSAGE`,
-		"misspell":    "misspell -j 1 {path}/*.go:PATH:LINE:COL:MESSAGE",
-		"staticcheck": "staticcheck {path}:PATH:LINE:COL:MESSAGE",
-		"structcheck": `structcheck {tests=-t} {path}:^(?:[^:]+: )?(?P<path>.*?\.go):(?P<line>\d+):(?P<col>\d+):\s*(?P<message>.+)$`,
-		"test":        `go test {path}:^--- FAIL: .*$\s+(?P<path>.*?\.go):(?P<line>\d+): (?P<message>.*)$`,
-		"testify":     `go test {path}:Location:\s+(?P<path>.*?\.go):(?P<line>\d+)$\s+Error:\s+(?P<message>[^\n]+)`,
-		"unconvert":   "unconvert {path}:PATH:LINE:COL:MESSAGE",
-		"unused":      `unused {path}:PATH:LINE:COL:MESSAGE`,
-		"varcheck":    `varcheck {path}:^(?:[^:]+: )?(?P<path>.*?\.go):(?P<line>\d+):(?P<col>\d+):\s*(?P<message>.*)$`,
-		"vet":         "go tool vet {path}/*.go:PATH:LINE:MESSAGE",
-		"vetshadow":   "go tool vet --shadow {path}/*.go:PATH:LINE:MESSAGE",
-	}
-	disabledLinters           = []string{"testify", "test", "gofmt", "goimports", "lll", "misspell", "unused"}
-	enabledLinters            = []string{}
-	linterMessageOverrideFlag = map[string]string{
-		"errcheck":    "error return value not checked ({message})",
-		"gocyclo":     "cyclomatic complexity {cyclo} of function {function}() is high (> {mincyclo})",
-		"gofmt":       "file is not gofmted with -s",
-		"goimports":   "file is not goimported",
-		"structcheck": "unused struct field {message}",
-		"varcheck":    "unused global variable {message}",
-	}
-	linterSeverityFlag = map[string]string{
-		"gotype":  "error",
-		"test":    "error",
-		"testify": "error",
-		"vet":     "error",
-	}
-	installMap = map[string]string{
-		"aligncheck":  "github.com/opennota/check/cmd/aligncheck",
-		"deadcode":    "github.com/tsenart/deadcode",
-		"dupl":        "github.com/mibk/dupl",
-		"errcheck":    "github.com/kisielk/errcheck",
-		"gas":         "github.com/HewlettPackard/gas",
-		"goconst":     "github.com/jgautheron/goconst/cmd/goconst",
-		"gocyclo":     "github.com/alecthomas/gocyclo",
-		"goimports":   "golang.org/x/tools/cmd/goimports",
-		"golint":      "github.com/golang/lint/golint",
-		"gosimple":    "honnef.co/go/simple/cmd/gosimple",
-		"gotype":      "golang.org/x/tools/cmd/gotype",
-		"ineffassign": "github.com/gordonklaus/ineffassign",
-		"interfacer":  "github.com/mvdan/interfacer/cmd/interfacer",
-		"lll":         "github.com/walle/lll/cmd/lll",
-		"misspell":    "github.com/client9/misspell/cmd/misspell",
-		"staticcheck": "honnef.co/go/staticcheck/cmd/staticcheck",
-		"structcheck": "github.com/opennota/check/cmd/structcheck",
-		"unconvert":   "github.com/mdempsky/unconvert",
-		"unused":      "honnef.co/go/unused/cmd/unused",
-		"varcheck":    "github.com/opennota/check/cmd/varcheck",
-	}
-	acceptsEllipsis = map[string]bool{
-		"aligncheck":  true,
-		"errcheck":    true,
-		"golint":      true,
-		"gosimple":    true,
-		"interfacer":  true,
-		"staticcheck": true,
-		"structcheck": true,
-		"test":        true,
-		"varcheck":    true,
-		"unconvert":   true,
-	}
-	slowLinters = []string{"structcheck", "varcheck", "errcheck", "aligncheck", "testify", "test", "interfacer", "unconvert", "deadcode"}
-	sortKeys    = []string{"none", "path", "line", "column", "severity", "message", "linter"}
-
-	pathsArg            = kingpin.Arg("path", "Directory to lint. Defaults to \".\". <path>/... will recurse.").Strings()
-	vendoredLintersFlag = kingpin.Flag("vendored-linters", "Use vendored linters (recommended).").Default("true").Bool()
-	fastFlag            = kingpin.Flag("fast", "Only run fast linters.").Bool()
-	installFlag         = kingpin.Flag("install", "Attempt to install all known linters.").Short('i').Bool()
-	updateFlag          = kingpin.Flag("update", "Pass -u to go tool when installing.").Short('u').Bool()
-	forceFlag           = kingpin.Flag("force", "Pass -f to go tool when installing.").Short('f').Bool()
-	debugFlag           = kingpin.Flag("debug", "Display messages for failed linters, etc.").Short('d').Bool()
-	concurrencyFlag     = kingpin.Flag("concurrency", "Number of concurrent linters to run.").Default("16").Short('j').Int()
-	excludeFlag         = kingpin.Flag("exclude", "Exclude messages matching these regular expressions.").Short('e').PlaceHolder("REGEXP").Strings()
-	includeFlag         = kingpin.Flag("include", "Include messages matching these regular expressions.").Short('I').PlaceHolder("REGEXP").Strings()
-	skipFlag            = kingpin.Flag("skip", "Skip directories with this name when expanding '...'.").Short('s').PlaceHolder("DIR...").Strings()
-	vendorFlag          = kingpin.Flag("vendor", "Enable vendoring support (skips 'vendor' directories and sets GO15VENDOREXPERIMENT=1).").Bool()
-	cycloFlag           = kingpin.Flag("cyclo-over", "Report functions with cyclomatic complexity over N (using gocyclo).").Default("10").Int()
-	lineLengthFlag      = kingpin.Flag("line-length", "Report lines longer than N (using lll).").Default("80").Int()
-	minConfidence       = kingpin.Flag("min-confidence", "Minimum confidence interval to pass to golint.").Default(".80").Float()
-	minOccurrences      = kingpin.Flag("min-occurrences", "Minimum occurrences to pass to goconst.").Default("3").Int()
-	minConstLength      = kingpin.Flag("min-const-length", "Minimumum constant length.").Default("3").Int()
-	duplThresholdFlag   = kingpin.Flag("dupl-threshold", "Minimum token sequence as a clone for dupl.").Default("50").Int()
-	sortFlag            = kingpin.Flag("sort", fmt.Sprintf("Sort output by any of %s.", strings.Join(sortKeys, ", "))).Default("none").Enums(sortKeys...)
-	testFlag            = kingpin.Flag("tests", "Include test files for linters that support this option").Short('t').Bool()
-	deadlineFlag        = kingpin.Flag("deadline", "Cancel linters if they have not completed within this duration.").Default("5s").Duration()
-	errorsFlag          = kingpin.Flag("errors", "Only show errors.").Bool()
-	jsonFlag            = kingpin.Flag("json", "Generate structured JSON rather than standard line-based output.").Bool()
-	checkstyleFlag      = kingpin.Flag("checkstyle", "Generate checkstyle XML rather than standard line-based output.").Bool()
-	enableGCFlag        = kingpin.Flag("enable-gc", "Enable GC for linters (useful on large repositories).").Bool()
-)
-
-func disableAllLinters(*kingpin.ParseContext) error {
-	disabledLinters = []string{}
-	for linter := range lintersFlag {
-		disabledLinters = append(disabledLinters, linter)
-	}
-	return nil
-}
-
-func enableAllLinters(*kingpin.ParseContext) error {
-	disabledLinters = []string{}
-	return nil
-}
-
 func init() {
-	kingpin.Flag("disable", fmt.Sprintf("List of linters to disable (%s).", strings.Join(disabledLinters, ","))).PlaceHolder("LINTER").Short('D').StringsVar(&disabledLinters)
-	kingpin.Flag("enable", "Enable previously disabled linters.").PlaceHolder("LINTER").Short('E').StringsVar(&enabledLinters)
-	kingpin.Flag("linter", "Specify a linter.").PlaceHolder("NAME:COMMAND:PATTERN").StringMapVar(&lintersFlag)
-	kingpin.Flag("message-overrides", "Override message from linter. {message} will be expanded to the original message.").PlaceHolder("LINTER:MESSAGE").StringMapVar(&linterMessageOverrideFlag)
-	kingpin.Flag("severity", "Map of linter severities.").PlaceHolder("LINTER:SEVERITY").StringMapVar(&linterSeverityFlag)
-	kingpin.Flag("disable-all", "Disable all linters.").Action(disableAllLinters).Bool()
-	kingpin.Flag("enable-all", "Enable all linters.").Action(enableAllLinters).Bool()
+	kingpin.Flag("config", "Load JSON configuration from file.").Action(loadConfig).String()
+	kingpin.Flag("disable", "Disable previously enabled linters.").PlaceHolder("LINTER").Short('D').Action(disableAction).Strings()
+	kingpin.Flag("enable", "Enable previously disabled linters.").PlaceHolder("LINTER").Short('E').Action(enableAction).Strings()
+	kingpin.Flag("linter", "Define a linter.").PlaceHolder("NAME:COMMAND:PATTERN").StringMapVar(&config.Linters)
+	kingpin.Flag("message-overrides", "Override message from linter. {message} will be expanded to the original message.").PlaceHolder("LINTER:MESSAGE").StringMapVar(&config.MessageOverride)
+	kingpin.Flag("severity", "Map of linter severities.").PlaceHolder("LINTER:SEVERITY").StringMapVar(&config.Severity)
+	kingpin.Flag("disable-all", "Disable all linters.").Action(disableAllAction).Bool()
+	kingpin.Flag("enable-all", "Enable all linters.").Action(enableAllAction).Bool()
+	kingpin.Flag("format", "Output format.").PlaceHolder(config.Format).StringVar(&config.Format)
+	kingpin.Flag("vendored-linters", "Use vendored linters (recommended).").BoolVar(&config.VendoredLinters)
+	kingpin.Flag("fast", "Only run fast linters.").BoolVar(&config.Fast)
+	kingpin.Flag("install", "Attempt to install all known linters.").Short('i').BoolVar(&config.Install)
+	kingpin.Flag("update", "Pass -u to go tool when installing.").Short('u').BoolVar(&config.Update)
+	kingpin.Flag("force", "Pass -f to go tool when installing.").Short('f').BoolVar(&config.Force)
+	kingpin.Flag("download-only", "Pass -d to go tool when installing.").BoolVar(&config.DownloadOnly)
+	kingpin.Flag("debug", "Display messages for failed linters, etc.").Short('d').BoolVar(&config.Debug)
+	kingpin.Flag("concurrency", "Number of concurrent linters to run.").PlaceHolder(fmt.Sprintf("%d", runtime.NumCPU())).Short('j').IntVar(&config.Concurrency)
+	kingpin.Flag("exclude", "Exclude messages matching these regular expressions.").Short('e').PlaceHolder("REGEXP").StringsVar(&config.Exclude)
+	kingpin.Flag("include", "Include messages matching these regular expressions.").Short('I').PlaceHolder("REGEXP").StringsVar(&config.Include)
+	kingpin.Flag("skip", "Skip directories with this name when expanding '...'.").Short('s').PlaceHolder("DIR...").StringsVar(&config.Skip)
+	kingpin.Flag("vendor", "Enable vendoring support (skips 'vendor' directories and sets GO15VENDOREXPERIMENT=1).").BoolVar(&config.Vendor)
+	kingpin.Flag("cyclo-over", "Report functions with cyclomatic complexity over N (using gocyclo).").PlaceHolder("10").IntVar(&config.Cyclo)
+	kingpin.Flag("line-length", "Report lines longer than N (using lll).").PlaceHolder("80").IntVar(&config.LineLength)
+	kingpin.Flag("min-confidence", "Minimum confidence interval to pass to golint.").PlaceHolder(".80").FloatVar(&config.MinConfidence)
+	kingpin.Flag("min-occurrences", "Minimum occurrences to pass to goconst.").PlaceHolder("3").IntVar(&config.MinOccurrences)
+	kingpin.Flag("min-const-length", "Minimumum constant length.").PlaceHolder("3").IntVar(&config.MinConstLength)
+	kingpin.Flag("dupl-threshold", "Minimum token sequence as a clone for dupl.").PlaceHolder("50").IntVar(&config.DuplThreshold)
+	kingpin.Flag("sort", fmt.Sprintf("Sort output by any of %s.", strings.Join(sortKeys, ", "))).PlaceHolder("none").EnumsVar(&config.Sort, sortKeys...)
+	kingpin.Flag("tests", "Include test files for linters that support this option").Short('t').BoolVar(&config.Test)
+	kingpin.Flag("deadline", "Cancel linters if they have not completed within this duration.").PlaceHolder("30s").DurationVar(&config.Deadline)
+	kingpin.Flag("errors", "Only show errors.").BoolVar(&config.Errors)
+	kingpin.Flag("json", "Generate structured JSON rather than standard line-based output.").BoolVar(&config.JSON)
+	kingpin.Flag("checkstyle", "Generate checkstyle XML rather than standard line-based output.").BoolVar(&config.Checkstyle)
+	kingpin.Flag("enable-gc", "Enable GC for linters (useful on large repositories).").BoolVar(&config.EnableGC)
+	kingpin.Flag("aggregate", "Aggregate issues reported by several linters.").BoolVar(&config.Aggregate)
+	kingpin.CommandLine.GetFlag("help").Short('h')
+}
+
+func loadConfig(app *kingpin.Application, element *kingpin.ParseElement, ctx *kingpin.ParseContext) error {
+	r, err := os.Open(*element.Value)
+	if err != nil {
+		return err
+	}
+	defer r.Close() // nolint: errcheck
+	err = json.NewDecoder(r).Decode(config)
+	if err != nil {
+		return err
+	}
+	if config.DeadlineJSONCrutch != "" {
+		config.Deadline, err = time.ParseDuration(config.DeadlineJSONCrutch)
+	}
+	for _, disable := range config.Disable {
+		for i, enable := range config.Enable {
+			if enable == disable {
+				config.Enable = append(config.Enable[:i], config.Enable[i+1:]...)
+				break
+			}
+		}
+	}
+	return err
+}
+
+func disableAction(app *kingpin.Application, element *kingpin.ParseElement, ctx *kingpin.ParseContext) error {
+	out := []string{}
+	for _, linter := range config.Enable {
+		if linter != *element.Value {
+			out = append(out, linter)
+		}
+	}
+	config.Enable = out
+	return nil
+}
+
+func enableAction(app *kingpin.Application, element *kingpin.ParseElement, ctx *kingpin.ParseContext) error {
+	config.Enable = append(config.Enable, *element.Value)
+	return nil
+}
+
+func disableAllAction(app *kingpin.Application, element *kingpin.ParseElement, ctx *kingpin.ParseContext) error {
+	config.Enable = []string{}
+	return nil
+}
+
+func enableAllAction(app *kingpin.Application, element *kingpin.ParseElement, ctx *kingpin.ParseContext) error {
+	for linter := range linterDefinitions {
+		config.Enable = append(config.Enable, linter)
+	}
+	return nil
 }
 
 type Issue struct {
@@ -258,15 +226,14 @@ type Issue struct {
 }
 
 func (i *Issue) String() string {
-	col := ""
-	if i.Col != 0 {
-		col = fmt.Sprintf("%d", i.Col)
-	}
-	return fmt.Sprintf("%s:%d:%s:%s: %s (%s)", strings.TrimSpace(i.Path), i.Line, col, i.Severity, strings.TrimSpace(i.Message), i.Linter)
+	buf := new(bytes.Buffer)
+	err := formatTemplate.Execute(buf, i)
+	kingpin.FatalIfError(err, "Invalid output format")
+	return buf.String()
 }
 
 func debug(format string, args ...interface{}) {
-	if *debugFlag {
+	if config.Debug {
 		fmt.Fprintf(os.Stderr, "DEBUG: "+format+"\n", args...)
 	}
 }
@@ -277,7 +244,7 @@ func warning(format string, args ...interface{}) {
 
 func formatLinters() string {
 	w := bytes.NewBuffer(nil)
-	for name := range lintersFlag {
+	for name := range linterDefinitions {
 		linter := LinterFromName(name)
 		install := "(" + linter.InstallFrom + ")"
 		if install == "()" {
@@ -290,7 +257,7 @@ func formatLinters() string {
 
 func formatSeverity() string {
 	w := bytes.NewBuffer(nil)
-	for name, severity := range linterSeverityFlag {
+	for name, severity := range config.Severity {
 		fmt.Fprintf(w, "  %s -> %s\n", name, severity)
 	}
 	return w.String()
@@ -324,7 +291,7 @@ func main() {
 	// Reduced (user) linting time on kingpin from 0.97s to 0.64s.
 	kingpin.CommandLine.Help = fmt.Sprintf(`Aggregate and normalise the output of a whole bunch of Go linters.
 
-Default linters:
+PlaceHolder linters:
 
 %s
 
@@ -333,59 +300,25 @@ Severity override map (default is "warning"):
 %s
 `, formatLinters(), formatSeverity())
 	kingpin.Parse()
-	if !*enableGCFlag {
-		_ = os.Setenv("GOGC", "off")
-	}
-	if *vendoredLintersFlag && *installFlag && *updateFlag {
-		warning(`Linters are now vendored by default, --update ignored. The original
-behaviour can be re-enabled with --no-vendored-linters.
-
-To request an update for a vendored linter file an issue at:
-https://github.com/alecthomas/gometalinter/issues/new
-`)
-		*updateFlag = false
-	}
-	// Force sorting by path if checkstyle mode is selected
-	// !jsonFlag check is required to handle:
-	// 	gometalinter --json --checkstyle --sort=severity
-	if *checkstyleFlag && !*jsonFlag {
-		*sortFlag = []string{"path"}
-	}
 
 	configureEnvironment()
-	// Default to skipping "vendor" directory if GO15VENDOREXPERIMENT=1 is enabled.
-	// TODO(alec): This will probably need to be enabled by default at a later time.
-	if os.Getenv("GO15VENDOREXPERIMENT") == "1" || *vendorFlag {
-		os.Setenv("GO15VENDOREXPERIMENT", "1")
-		*skipFlag = append(*skipFlag, "vendor")
-		*vendorFlag = true
-	}
-	var exclude *regexp.Regexp
-	if len(*excludeFlag) > 0 {
-		exclude = regexp.MustCompile(strings.Join(*excludeFlag, "|"))
-	}
 
-	var include *regexp.Regexp
-	if len(*includeFlag) > 0 {
-		include = regexp.MustCompile(strings.Join(*includeFlag, "|"))
-	}
-
-	if *installFlag {
+	if config.Install {
 		installLinters()
 		return
 	}
 
-	runtime.GOMAXPROCS(*concurrencyFlag)
+	include, exclude := processConfig(config)
 
 	start := time.Now()
-	paths := expandPaths(*pathsArg, *skipFlag)
+	paths := expandPaths(*pathsArg, config.Skip)
 
 	linters := lintersFromFlags()
 	status := 0
-	issues, errch := runLinters(linters, paths, *pathsArg, *concurrencyFlag, exclude, include)
-	if *jsonFlag {
+	issues, errch := runLinters(linters, paths, *pathsArg, config.Concurrency, exclude, include)
+	if config.JSON {
 		status |= outputToJSON(issues)
-	} else if *checkstyleFlag {
+	} else if config.Checkstyle {
 		status |= outputToCheckstyle(issues)
 	} else {
 		status |= outputToConsole(issues)
@@ -399,10 +332,60 @@ https://github.com/alecthomas/gometalinter/issues/new
 	os.Exit(status)
 }
 
+// nolint: gocyclo
+func processConfig(config *Config) (include *regexp.Regexp, exclude *regexp.Regexp) {
+	// Move configured linters into linterDefinitions.
+	for name, definition := range config.Linters {
+		linterDefinitions[name] = definition
+	}
+
+	tmpl, err := template.New("output").Parse(config.Format)
+	kingpin.FatalIfError(err, "invalid format %q", config.Format)
+	formatTemplate = tmpl
+	if !config.EnableGC {
+		_ = os.Setenv("GOGC", "off")
+	}
+	if config.VendoredLinters && config.Install && config.Update {
+		warning(`Linters are now vendored by default, --update ignored. The original
+behaviour can be re-enabled with --no-vendored-linters.
+
+To request an update for a vendored linter file an issue at:
+https://github.com/alecthomas/gometalinter/issues/new
+`)
+		config.Update = false
+	}
+	// Force sorting by path if checkstyle mode is selected
+	// !jsonFlag check is required to handle:
+	// 	gometalinter --json --checkstyle --sort=severity
+	if config.Checkstyle && !config.JSON {
+		config.Sort = []string{"path"}
+	}
+
+	// PlaceHolder to skipping "vendor" directory if GO15VENDOREXPERIMENT=1 is enabled.
+	// TODO(alec): This will probably need to be enabled by default at a later time.
+	if os.Getenv("GO15VENDOREXPERIMENT") == "1" || config.Vendor {
+		if err := os.Setenv("GO15VENDOREXPERIMENT", "1"); err != nil {
+			warning("setenv GO15VENDOREXPERIMENT: %s", err)
+		}
+		config.Skip = append(config.Skip, "vendor")
+		config.Vendor = true
+	}
+	if len(config.Exclude) > 0 {
+		exclude = regexp.MustCompile(strings.Join(config.Exclude, "|"))
+	}
+
+	if len(config.Include) > 0 {
+		include = regexp.MustCompile(strings.Join(config.Include, "|"))
+	}
+
+	runtime.GOMAXPROCS(config.Concurrency)
+	return include, exclude
+}
+
 func outputToConsole(issues chan *Issue) int {
 	status := 0
 	for issue := range issues {
-		if *errorsFlag && issue.Severity != Error {
+		if config.Errors && issue.Severity != Error {
 			continue
 		}
 		fmt.Println(issue.String())
@@ -415,7 +398,7 @@ func outputToJSON(issues chan *Issue) int {
 	fmt.Println("[")
 	status := 0
 	for issue := range issues {
-		if *errorsFlag && issue.Severity != Error {
+		if config.Errors && issue.Severity != Error {
 			continue
 		}
 		if status != 0 {
@@ -432,32 +415,33 @@ func outputToJSON(issues chan *Issue) int {
 
 func runLinters(linters map[string]*Linter, paths, ellipsisPaths []string, concurrency int, exclude *regexp.Regexp, include *regexp.Regexp) (chan *Issue, chan error) {
 	errch := make(chan error, len(linters)*(len(paths)+len(ellipsisPaths)))
-	concurrencych := make(chan bool, *concurrencyFlag)
+	concurrencych := make(chan bool, config.Concurrency)
 	incomingIssues := make(chan *Issue, 1000000)
-	processedIssues := maybeSortIssues(incomingIssues)
+	directives := newDirectiveParser(paths)
+	processedIssues := filterIssuesViaDirectives(directives, maybeSortIssues(maybeAggregateIssues(incomingIssues)))
 	wg := &sync.WaitGroup{}
 	for _, linter := range linters {
 		// Recreated in each loop because it is mutated by executeLinter().
 		vars := Vars{
-			"duplthreshold":    fmt.Sprintf("%d", *duplThresholdFlag),
-			"mincyclo":         fmt.Sprintf("%d", *cycloFlag),
-			"maxlinelength":    fmt.Sprintf("%d", *lineLengthFlag),
-			"min_confidence":   fmt.Sprintf("%f", *minConfidence),
-			"min_occurrences":  fmt.Sprintf("%d", *minOccurrences),
-			"min_const_length": fmt.Sprintf("%d", *minConstLength),
+			"duplthreshold":    fmt.Sprintf("%d", config.DuplThreshold),
+			"mincyclo":         fmt.Sprintf("%d", config.Cyclo),
+			"maxlinelength":    fmt.Sprintf("%d", config.LineLength),
+			"min_confidence":   fmt.Sprintf("%f", config.MinConfidence),
+			"min_occurrences":  fmt.Sprintf("%d", config.MinOccurrences),
+			"min_const_length": fmt.Sprintf("%d", config.MinConstLength),
 			"tests":            "",
 		}
-		if *testFlag {
+		if config.Test {
 			vars["tests"] = "-t"
 		}
 		linterPaths := paths
 		// Most linters don't exclude vendor paths when recursing, so we don't use ... paths.
-		if acceptsEllipsis[linter.Name] && !*vendorFlag && len(ellipsisPaths) > 0 {
+		if acceptsEllipsis[linter.Name] && !config.Vendor && len(ellipsisPaths) > 0 {
 			linterPaths = ellipsisPaths
 		}
 		for _, path := range linterPaths {
 			wg.Add(1)
-			deadline := time.After(*deadlineFlag)
+			deadline := time.After(config.Deadline)
 			state := &linterState{
 				Linter:   linter,
 				issues:   incomingIssues,
@@ -487,6 +471,7 @@ func runLinters(linters map[string]*Linter, paths, ellipsisPaths []string, concu
 	return processedIssues, errch
 }
 
+// nolint: gocyclo
 func expandPaths(paths, skip []string) []string {
 	if len(paths) == 0 {
 		paths = []string{"."}
@@ -533,17 +518,21 @@ func expandPaths(paths, skip []string) []string {
 
 func makeInstallCommand(linters ...string) []string {
 	cmd := []string{"get"}
-	if *vendoredLintersFlag {
+	if config.VendoredLinters {
 		cmd = []string{"install"}
+	} else {
+		if config.Update {
+			cmd = append(cmd, "-u")
+		}
+		if config.Force {
+			cmd = append(cmd, "-f")
+		}
+		if config.DownloadOnly {
+			cmd = append(cmd, "-d")
+		}
 	}
-	if *debugFlag {
+	if config.Debug {
 		cmd = append(cmd, "-v")
-	}
-	if *updateFlag {
-		cmd = append(cmd, "-u")
-	}
-	if *forceFlag {
-		cmd = append(cmd, "-f")
 	}
 	cmd = append(cmd, linters...)
 	return cmd
@@ -552,7 +541,7 @@ func makeInstallCommand(linters ...string) []string {
 func installLintersWithOneCommand(targets []string) error {
 	cmd := makeInstallCommand(targets...)
 	debug("go %s", strings.Join(cmd, " "))
-	c := exec.Command("go", cmd...)
+	c := exec.Command("go", cmd...) // nolint: gas
 	c.Stdout = os.Stdout
 	c.Stderr = os.Stderr
 	return c.Run()
@@ -563,7 +552,7 @@ func installLintersIndividually(targets []string) {
 	for _, target := range targets {
 		cmd := makeInstallCommand(target)
 		debug("go %s", strings.Join(cmd, " "))
-		c := exec.Command("go", cmd...)
+		c := exec.Command("go", cmd...) // nolint: gas
 		c.Stdout = os.Stdout
 		c.Stderr = os.Stderr
 		if err := c.Run(); err != nil {
@@ -584,7 +573,11 @@ func installLinters() {
 		targets = append(targets, target)
 	}
 	namesStr := strings.Join(names, "\n  ")
-	fmt.Printf("Installing:\n  %s\n", namesStr)
+	if config.DownloadOnly {
+		fmt.Printf("Downloading:\n  %s\n", namesStr)
+	} else {
+		fmt.Printf("Installing:\n  %s\n", namesStr)
+	}
 	err := installLintersWithOneCommand(targets)
 	if err == nil {
 		return
@@ -593,14 +586,21 @@ func installLinters() {
 	installLintersIndividually(targets)
 }
 
+func maybeAggregateIssues(issues chan *Issue) chan *Issue {
+	if !config.Aggregate {
+		return issues
+	}
+	return aggregateIssues(issues)
+}
+
 func maybeSortIssues(issues chan *Issue) chan *Issue {
-	if reflect.DeepEqual([]string{"none"}, *sortFlag) {
+	if reflect.DeepEqual([]string{"none"}, config.Sort) {
 		return issues
 	}
 	out := make(chan *Issue, 1000000)
 	sorted := &sortedIssues{
 		issues: []*Issue{},
-		order:  *sortFlag,
+		order:  config.Sort,
 	}
 	go func() {
 		for issue := range issues {
@@ -636,7 +636,7 @@ func (l *linterState) InterpolatedCommand() string {
 }
 
 func (l *linterState) ShouldChdir() bool {
-	return *vendorFlag || !strings.HasSuffix(l.path, "/...") || !strings.Contains(l.Command, "{path}")
+	return config.Vendor || !strings.HasSuffix(l.path, "/...") || !strings.Contains(l.Command, "{path}")
 }
 
 func parseCommand(dir, command string) (string, []string, error) {
@@ -683,7 +683,7 @@ func executeLinter(state *linterState) error {
 	}
 	debug("executing %s %q", exe, args)
 	buf := bytes.NewBuffer(nil)
-	cmd := exec.Command(exe, args...)
+	cmd := exec.Command(exe, args...) // nolint: gas
 	if state.ShouldChdir() {
 		cmd.Dir = state.path
 	}
@@ -719,7 +719,7 @@ func executeLinter(state *linterState) error {
 	}
 
 	processOutput(state, buf.Bytes())
-	elapsed := time.Now().Sub(start)
+	elapsed := time.Since(start)
 	debug("%s linter took %s", state.Name, elapsed)
 	return nil
 }
@@ -738,33 +738,21 @@ func (l *linterState) fixPath(path string) string {
 
 func lintersFromFlags() map[string]*Linter {
 	out := map[string]*Linter{}
-	for name := range lintersFlag {
-		out[name] = LinterFromName(name)
+	for _, linter := range config.Enable {
+		out[linter] = LinterFromName(linter)
 	}
-	enabled := make([]string, len(enabledLinters))
-	copy(enabled, enabledLinters)
-	disabled := make([]string, len(disabledLinters))
-	copy(disabled, disabledLinters)
-
-	// Disable slow linters.
-	if *fastFlag {
-		disabled = append(disabled, slowLinters...)
-	}
-
-	disable := map[string]bool{}
-	for _, linter := range disabled {
-		disable[linter] = true
-	}
-	for _, linter := range enabled {
-		delete(disable, linter)
-	}
-
-	for linter := range disable {
+	for _, linter := range config.Disable {
 		delete(out, linter)
+	}
+	if config.Fast {
+		for _, linter := range slowLinters {
+			delete(out, linter)
+		}
 	}
 	return out
 }
 
+// nolint: gocyclo
 func processOutput(state *linterState, out []byte) {
 	re := state.regex
 	all := re.FindAllSubmatchIndex(out, -1)
@@ -772,13 +760,19 @@ func processOutput(state *linterState, out []byte) {
 	for _, indices := range all {
 		group := [][]byte{}
 		for i := 0; i < len(indices); i += 2 {
-			fragment := out[indices[i]:indices[i+1]]
+			var fragment []byte
+			if indices[i] != -1 {
+				fragment = out[indices[i]:indices[i+1]]
+			}
 			group = append(group, fragment)
 		}
 
 		issue := &Issue{Line: 1}
 		issue.Linter = LinterFromName(state.Name)
 		for i, name := range re.SubexpNames() {
+			if group[i] == nil {
+				continue
+			}
 			part := string(group[i])
 			if name != "" {
 				state.vars[name] = part
@@ -803,10 +797,10 @@ func processOutput(state *linterState, out []byte) {
 			case "":
 			}
 		}
-		if m, ok := linterMessageOverrideFlag[state.Name]; ok {
+		if m, ok := config.MessageOverride[state.Name]; ok {
 			issue.Message = state.vars.Replace(m)
 		}
-		if sev, ok := linterSeverityFlag[state.Name]; ok {
+		if sev, ok := config.Severity[state.Name]; ok {
 			issue.Severity = Severity(sev)
 		} else {
 			issue.Severity = "warning"
@@ -823,7 +817,7 @@ func processOutput(state *linterState, out []byte) {
 }
 
 func findVendoredLinters() string {
-	gopaths := strings.Split(os.Getenv("GOPATH"), string(os.PathListSeparator))
+	gopaths := strings.Split(getGoPath(), string(os.PathListSeparator))
 	for _, home := range vendoredSearchPaths {
 		for _, p := range gopaths {
 			joined := append([]string{p, "src"}, home...)
@@ -837,16 +831,27 @@ func findVendoredLinters() string {
 
 }
 
+// Go 1.8 compatible GOPATH.
+func getGoPath() string {
+	path := os.Getenv("GOPATH")
+	if path == "" {
+		user, err := user.Current()
+		kingpin.FatalIfError(err, "")
+		path = filepath.Join(user.HomeDir, "go")
+	}
+	return path
+}
+
 // Add all "bin" directories from GOPATH to PATH, as well as GOBIN if set.
 func configureEnvironment() {
-	gopaths := strings.Split(os.Getenv("GOPATH"), string(os.PathListSeparator))
+	gopaths := strings.Split(getGoPath(), string(os.PathListSeparator))
 	paths := strings.Split(os.Getenv("PATH"), string(os.PathListSeparator))
 	gobin := os.Getenv("GOBIN")
 
-	if *vendoredLintersFlag && *installFlag {
+	if config.VendoredLinters && config.Install {
 		vendorRoot := findVendoredLinters()
 		if vendorRoot == "" {
-			kingpin.Fatalf("could not find vendored linters in %s", os.Getenv("GOPATH"))
+			kingpin.Fatalf("could not find vendored linters in GOPATH=%q", getGoPath())
 		}
 		debug("found vendored linters at %s, updating environment", vendorRoot)
 		if gobin == "" {
@@ -866,10 +871,19 @@ func configureEnvironment() {
 
 	path := strings.Join(paths, string(os.PathListSeparator))
 	gopath := strings.Join(gopaths, string(os.PathListSeparator))
-	os.Setenv("PATH", path)
+
+	if err := os.Setenv("PATH", path); err != nil {
+		warning("setenv PATH: %s", err)
+	}
 	debug("PATH=%s", os.Getenv("PATH"))
-	os.Setenv("GOPATH", gopath)
+
+	if err := os.Setenv("GOPATH", gopath); err != nil {
+		warning("setenv GOPATH: %s", err)
+	}
 	debug("GOPATH=%s", os.Getenv("GOPATH"))
-	os.Setenv("GOBIN", gobin)
+
+	if err := os.Setenv("GOBIN", gobin); err != nil {
+		warning("setenv GOBIN: %s", err)
+	}
 	debug("GOBIN=%s", os.Getenv("GOBIN"))
 }
