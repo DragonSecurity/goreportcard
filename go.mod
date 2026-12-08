@@ -5,7 +5,7 @@ go 1.27.4
 require (
 	github.com/alecthomas/gometalinter v1.1.0
 	github.com/client9/misspell v0.3.4
-	github.com/dgraph-io/badger/v2 v2.2007.4
+	github.com/dgraph-io/badger/v4 v4.9.6
 	github.com/dustin/go-humanize v1.1.0
 	github.com/fzipp/gocyclo v0.6.0
 	github.com/gordonklaus/ineffassign v0.0.0-20210914165742-4cc7213b9bc8
