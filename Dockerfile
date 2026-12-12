@@ -1,4 +1,4 @@
-FROM golang:1.16.3-alpine@sha256:49c07aa83790aca732250c2258b5912659df31b6bfa2ab428661bc66833769e1
+FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
 
 RUN apk add --update --no-cache git make \
     && go get golang.org/x/tools/go/vcs
