@@ -1,6 +1,6 @@
 module github.com/gojp/goreportcard
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/alecthomas/gometalinter v1.1.0
